@@ -8,9 +8,7 @@ import { OrbState } from "@/lib/types";
 
 interface SpeechRecognitionResultLike {
   isFinal: boolean;
-  0: {
-    transcript: string;
-  };
+  transcript: string;
 }
 
 interface SpeechRecognitionEventLike extends Event {
@@ -31,13 +29,16 @@ interface SpeechRecognitionLike {
   abort: () => void;
   onstart: (() => void) | null;
   onend: (() => void) | null;
-  onerror: ((event: { error: string }) => void) | null;
+  onerror: ((event: unknown) => void) | null;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
 }
 
-interface WindowWithSpeech extends Window {
-  SpeechRecognition?: new () => SpeechRecognitionLike;
-  webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+type LocalSpeechRecognitionConstructor =
+  new () => SpeechRecognitionLike;
+
+interface LocalSpeechWindow {
+  SpeechRecognition?: LocalSpeechRecognitionConstructor;
+  webkitSpeechRecognition?: LocalSpeechRecognitionConstructor;
 }
 
 interface RealtimeSession {
@@ -60,6 +61,7 @@ export function useRealtimeSession(): RealtimeSession {
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const activeRef = useRef(false);
   const speakingRef = useRef(false);
+  const orbStateRef = useRef<OrbState>("idle");
 
   const upsertStreaming = useMutation(api.messages.upsertStreaming);
   const finalizeMessage = useMutation(api.messages.finalize);
@@ -68,6 +70,7 @@ export function useRealtimeSession(): RealtimeSession {
 
   const setState = useCallback(
     (state: OrbState) => {
+      orbStateRef.current = state;
       setOrbState(state);
 
       void setVoiceState({
@@ -82,7 +85,10 @@ export function useRealtimeSession(): RealtimeSession {
     (text: string) => {
       if (!text.trim()) return;
 
-      if (typeof window === "undefined" || !window.speechSynthesis) {
+      if (
+        typeof window === "undefined" ||
+        !window.speechSynthesis
+      ) {
         setState("idle");
         return;
       }
@@ -90,8 +96,10 @@ export function useRealtimeSession(): RealtimeSession {
       window.speechSynthesis.cancel();
 
       const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = 1;
-      utterance.pitch = 1;
+
+      utterance.lang = "en-US";
+      utterance.rate = 0.95;
+      utterance.pitch = 0.9;
       utterance.volume = 1;
 
       utterance.onstart = () => {
@@ -116,104 +124,203 @@ export function useRealtimeSession(): RealtimeSession {
 
   const askOllama = useCallback(
     async (userText: string) => {
+      if (!userText.trim()) return;
+
       const itemId =
         typeof crypto !== "undefined" && crypto.randomUUID
           ? crypto.randomUUID()
           : `user - ${Date.now()} `;
 
-      await upsertStreaming({
-        itemId,
-        role: "user",
-        text: userText,
-      });
+      try {
+        await upsertStreaming({
+          itemId,
+          role: "user",
+          text: userText,
+        });
 
-      await finalizeMessage({
-        itemId,
-        role: "user",
-        text: userText,
-        interrupted: false,
-      });
+        await finalizeMessage({
+          itemId,
+          role: "user",
+          text: userText,
+          interrupted: false,
+        });
 
-      setState("thinking");
+        setState("thinking");
 
-      void logTimeline({
-        kind: "user_spoke",
-        label: "User spoke",
-        detail: userText.slice(0, 80),
-      }).catch(() => { });
+        void logTimeline({
+          kind: "user_spoke",
+          label: "User spoke",
+          detail: userText.slice(0, 80),
+        }).catch(() => { });
 
-      const response = await fetch("/api/ollama/chat", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          messages: [
-            {
-              role: "system",
-              content:
-                "You are JARVIS, a helpful personal AI assistant. " +
-                "Answer naturally and concisely. " +
-                "You are running locally through Ollama using Gemma3. " +
-                "Do not claim to have performed an action unless you actually did it.",
-            },
-            {
-              role: "user",
-              content: userText,
-            },
-          ],
-        }),
-      });
+        const response = await fetch("/api/ollama/chat", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            messages: [
+              {
+                role: "system",
+                content:
+                  "You are JARVIS, a helpful personal AI assistant. " +
+                  "Answer naturally and concisely. " +
+                  "You are running locally through Ollama using Gemma3. " +
+                  "Do not claim to have performed an action unless you actually did it.",
+              },
+              {
+                role: "user",
+                content: userText,
+              },
+            ],
+          }),
+        });
 
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        throw new Error(
-          data.details || data.error || "Ollama request failed"
+        if (!response.ok) {
+          const data = await response.json().catch(() => ({}));
+
+          throw new Error(
+            data.details ||
+            data.error ||
+            `Ollama request failed(${response.status})`
+          );
+        }
+
+        const reader = response.body?.getReader();
+
+        if (!reader) {
+          throw new Error(
+            "Ollama response body is not readable"
+          );
+        }
+
+        const decoder = new TextDecoder();
+
+        let buffer = "";
+        let answer = "";
+
+        const assistantItemId =
+          typeof crypto !== "undefined" &&
+            crypto.randomUUID
+            ? crypto.randomUUID()
+            : `assistant - ${Date.now()} `;
+
+        while (true) {
+          const { done, value } = await reader.read();
+
+          if (done) break;
+
+          buffer += decoder.decode(value, {
+            stream: true,
+          });
+
+          const lines = buffer.split("\n");
+
+          buffer = lines.pop() ?? "";
+
+          for (const line of lines) {
+            if (!line.trim()) continue;
+
+            try {
+              const chunk = JSON.parse(line);
+
+              const token =
+                chunk?.message?.content ??
+                chunk?.response ??
+                "";
+
+              if (!token) continue;
+
+              answer += token;
+
+              await upsertStreaming({
+                itemId: assistantItemId,
+                role: "assistant",
+                text: answer,
+              });
+            } catch {
+              // Ignore incomplete JSON chunks.
+            }
+          }
+        }
+
+        if (buffer.trim()) {
+          try {
+            const chunk = JSON.parse(buffer);
+
+            answer +=
+              chunk?.message?.content ??
+              chunk?.response ??
+              "";
+          } catch {
+            // Ignore incomplete final JSON.
+          }
+        }
+
+        if (!answer.trim()) {
+          throw new Error(
+            "Ollama returned an empty response"
+          );
+        }
+
+        await upsertStreaming({
+          itemId: assistantItemId,
+          role: "assistant",
+          text: answer,
+        });
+
+        await finalizeMessage({
+          itemId: assistantItemId,
+          role: "assistant",
+          text: answer,
+          interrupted: false,
+        });
+
+        void logTimeline({
+          kind: "response_generated",
+          label: "Response generated",
+          detail: answer.slice(0, 80),
+        }).catch(() => { });
+
+        speak(answer);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : String(err);
+
+        console.error(
+          "[jarvis] Ollama error:",
+          err
         );
+
+        setError(message);
+        setState("error");
+
+        window.setTimeout(() => {
+          if (activeRef.current) {
+            setState("idle");
+          }
+        }, 1500);
       }
-
-      const data = await response.json();
-      const answer =
-        data.response ||
-        data.message?.content ||
-        "I could not generate a response.";
-
-      const assistantItemId =
-        typeof crypto !== "undefined" && crypto.randomUUID
-          ? crypto.randomUUID()
-          : `assistant - ${Date.now()} `;
-
-      await upsertStreaming({
-        itemId: assistantItemId,
-        role: "assistant",
-        text: answer,
-      });
-
-      await finalizeMessage({
-        itemId: assistantItemId,
-        role: "assistant",
-        text: answer,
-        interrupted: false,
-      });
-
-      void logTimeline({
-        kind: "response_generated",
-        label: "Response generated",
-        detail: answer.slice(0, 80),
-      }).catch(() => { });
-
-      speak(answer);
     },
-    [finalizeMessage, logTimeline, setState, speak, upsertStreaming]
+    [
+      finalizeMessage,
+      logTimeline,
+      setState,
+      speak,
+      upsertStreaming,
+    ]
   );
 
   const setupRecognition = useCallback(() => {
-    if (typeof window === "undefined") return null;
+    if (typeof window === "undefined") {
+      return null;
+    }
 
-    const speechWindow = window as WindowWithSpeech;
+    const speechWindow =
+      window as unknown as LocalSpeechWindow;
 
     const SpeechRecognition =
-      speechWindow.SpeechRecognition ||
+      speechWindow.SpeechRecognition ??
       speechWindow.webkitSpeechRecognition;
 
     if (!SpeechRecognition) {
@@ -239,30 +346,16 @@ export function useRealtimeSession(): RealtimeSession {
 
       if (!text) return;
 
-      void askOllama(text).catch((err) => {
-        const message =
-          err instanceof Error ? err.message : String(err);
-
-        console.error("[jarvis] Ollama error:", err);
-
-        setError(message);
-        setState("error");
-
-        setTimeout(() => {
-          if (activeRef.current) {
-            setState("idle");
-          }
-        }, 1500);
-      });
+      void askOllama(text);
     };
 
     recognition.onerror = (event) => {
-      console.error("[jarvis] speech recognition error:", event.error);
+      console.error(
+        "[jarvis] speech recognition error:",
+        event
+      );
 
-      if (event.error !== "no-speech") {
-        setError(`Speech recognition error: ${event.error} `);
-        setState("error");
-      } else {
+      if (activeRef.current) {
         setState("idle");
       }
     };
@@ -281,32 +374,39 @@ export function useRealtimeSession(): RealtimeSession {
   }, [askOllama, setState]);
 
   const activate = useCallback(async () => {
-    if (activeRef.current || connecting) return;
+    if (activeRef.current || connecting) {
+      return;
+    }
 
     setConnecting(true);
     setError(null);
 
     try {
       if (typeof window === "undefined") {
-        throw new Error("Browser environment required");
+        throw new Error(
+          "Browser environment required"
+        );
       }
 
-      const speechWindow = window as WindowWithSpeech;
+      const speechWindow =
+        window as unknown as LocalSpeechWindow;
 
       const SpeechRecognition =
-        speechWindow.SpeechRecognition ||
+        speechWindow.SpeechRecognition ??
         speechWindow.webkitSpeechRecognition;
 
       if (!SpeechRecognition) {
         throw new Error(
-          "Speech recognition is not supported in this browser. Use Chrome or Edge."
+          "Speech recognition is not supported. Please use Google Chrome or Microsoft Edge."
         );
       }
 
       const recognition = setupRecognition();
 
       if (!recognition) {
-        throw new Error("Could not initialize speech recognition.");
+        throw new Error(
+          "Could not initialize speech recognition."
+        );
       }
 
       recognitionRef.current = recognition;
@@ -323,7 +423,8 @@ export function useRealtimeSession(): RealtimeSession {
       void logTimeline({
         kind: "completed",
         label: "Jarvis online",
-        detail: "Ollama/Gemma3 local voice session",
+        detail:
+          "Ollama/Gemma3 local voice session",
       }).catch(() => { });
 
       recognition.start();
@@ -331,7 +432,10 @@ export function useRealtimeSession(): RealtimeSession {
       const message =
         err instanceof Error ? err.message : String(err);
 
-      console.error("[jarvis] activation failed:", err);
+      console.error(
+        "[jarvis] activation failed:",
+        err
+      );
 
       setError(message);
       activeRef.current = false;
@@ -361,13 +465,13 @@ export function useRealtimeSession(): RealtimeSession {
     speakingRef.current = false;
 
     setActive(false);
-    setOrbState("idle");
+    setState("idle");
 
     void setVoiceState({
       orbState: "idle",
       sessionActive: false,
     }).catch(() => { });
-  }, [setVoiceState]);
+  }, [setState, setVoiceState]);
 
   const notifySystem = useCallback(
     (text: string) => {
@@ -376,7 +480,10 @@ export function useRealtimeSession(): RealtimeSession {
       void askOllama(
         `System notification: ${text}. Acknowledge this briefly.`
       ).catch((err) => {
-        console.error("[jarvis] system notification error:", err);
+        console.error(
+          "[jarvis] system notification error:",
+          err
+        );
       });
     },
     [askOllama]
@@ -384,15 +491,24 @@ export function useRealtimeSession(): RealtimeSession {
 
   const getLevel = useCallback(() => {
     if (orbState === "listening") {
-      return 0.45 + Math.sin(Date.now() / 100) * 0.15;
+      return (
+        0.45 +
+        Math.sin(Date.now() / 100) * 0.15
+      );
     }
 
     if (orbState === "speaking") {
-      return 0.35 + Math.sin(Date.now() / 80) * 0.2;
+      return (
+        0.35 +
+        Math.sin(Date.now() / 80) * 0.2
+      );
     }
 
     if (orbState === "thinking") {
-      return 0.18 + Math.sin(Date.now() / 300) * 0.08;
+      return (
+        0.18 +
+        Math.sin(Date.now() / 300) * 0.08
+      );
     }
 
     return 0;
@@ -409,17 +525,17 @@ export function useRealtimeSession(): RealtimeSession {
   }, []);
 
   useEffect(() => {
-    const id = setInterval(() => {
+    const id = window.setInterval(() => {
       if (!activeRef.current) return;
 
       void setVoiceState({
-        orbState,
+        orbState: orbStateRef.current,
         sessionActive: true,
       }).catch(() => { });
     }, 10000);
 
-    return () => clearInterval(id);
-  }, [orbState, setVoiceState]);
+    return () => window.clearInterval(id);
+  }, [setVoiceState]);
 
   return {
     orbState,
@@ -432,8 +548,4 @@ export function useRealtimeSession(): RealtimeSession {
     notifySystem,
   };
 }
-
-const orbStateRef: { current: OrbState } = {
-  current: "idle",
-};
 
