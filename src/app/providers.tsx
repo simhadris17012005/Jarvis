@@ -9,5 +9,10 @@ export function Providers({ children }: { children: React.ReactNode }) {
     () => new ConvexReactClient(process.env.NEXT_PUBLIC_CONVEX_URL!),
     []
   );
-  return <ConvexAuthProvider client={client}>{children}</ConvexAuthProvider>;
+
+  return (
+    <ConvexAuthProvider client={client}>
+      {children}
+    </ConvexAuthProvider>
+  );
 }
