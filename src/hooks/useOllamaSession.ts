@@ -28,6 +28,11 @@ interface SpeechRecognitionEventLike {
   };
 }
 
+interface SpeechRecognitionErrorEventLike {
+  error?: string;
+  message?: string;
+}
+
 interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
@@ -38,7 +43,7 @@ interface SpeechRecognitionLike {
 
   onstart: (() => void) | null;
   onend: (() => void) | null;
-  onerror: ((event: unknown) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
 }
 
@@ -62,6 +67,10 @@ export function useOllamaSession(): OllamaSession {
   const speakingRef = useRef(false);
   const processingRef = useRef(false);
 
+  // Point 1 fix: tracks the in-flight Ollama fetch so we can cancel it
+  // if the user deactivates Jarvis mid-request.
+  const abortControllerRef = useRef<AbortController | null>(null);
+
   const upsertStreaming = useMutation(api.messages.upsertStreaming);
   const finalizeMessage = useMutation(api.messages.finalize);
   const logTimeline = useMutation(api.timeline.log);
@@ -72,6 +81,27 @@ export function useOllamaSession(): OllamaSession {
    * Text to Speech
    * ------------------------------------------------------------
    */
+
+  // Point 5 fix: onend and onerror did the same thing — extracted here.
+  const resumeListeningAfterSpeech = useCallback(() => {
+    speakingRef.current = false;
+
+    if (activeRef.current) {
+      setOrbState("listening");
+
+      setTimeout(() => {
+        if (!activeRef.current || speakingRef.current) return;
+
+        try {
+          recognitionRef.current?.start();
+        } catch {
+          // Already running.
+        }
+      }, 150);
+    } else {
+      setOrbState("idle");
+    }
+  }, []);
 
   const speak = useCallback(
     (text: string) => {
@@ -96,50 +126,12 @@ export function useOllamaSession(): OllamaSession {
       utterance.pitch = 0.9;
       utterance.volume = 1;
 
-      utterance.onend = () => {
-        speakingRef.current = false;
-
-        if (activeRef.current) {
-          setOrbState("listening");
-
-          // Start listening again after Jarvis finishes.
-          setTimeout(() => {
-            if (!activeRef.current || speakingRef.current) return;
-
-            try {
-              recognitionRef.current?.start();
-            } catch {
-              // Already running.
-            }
-          }, 150);
-        } else {
-          setOrbState("idle");
-        }
-      };
-
-      utterance.onerror = () => {
-        speakingRef.current = false;
-
-        if (activeRef.current) {
-          setOrbState("listening");
-
-          setTimeout(() => {
-            if (!activeRef.current || speakingRef.current) return;
-
-            try {
-              recognitionRef.current?.start();
-            } catch {
-              // Already running.
-            }
-          }, 150);
-        } else {
-          setOrbState("idle");
-        }
-      };
+      utterance.onend = resumeListeningAfterSpeech;
+      utterance.onerror = resumeListeningAfterSpeech;
 
       window.speechSynthesis.speak(utterance);
     },
-    []
+    [resumeListeningAfterSpeech]
   );
 
   /*
@@ -160,8 +152,13 @@ export function useOllamaSession(): OllamaSession {
       setError(null);
       setOrbState("thinking");
 
-      const userItemId = `ollama-user-${Date.now()}`;
-      const assistantItemId = `ollama-assistant-${Date.now()}`;
+      const userItemId = `ollama-user-${crypto.randomUUID()}`;
+      const assistantItemId = `ollama-assistant-${crypto.randomUUID()}`;
+
+      // Point 1 fix: fresh AbortController per request, stored so
+      // deactivate() can cancel it.
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
       try {
         /*
@@ -184,7 +181,7 @@ export function useOllamaSession(): OllamaSession {
           kind: "user_spoke",
           label: "User spoke",
           detail: text.slice(0, 80),
-        }).catch(() => { });
+        }).catch(() => {});
 
         /*
          * Ask Ollama
@@ -202,23 +199,21 @@ export function useOllamaSession(): OllamaSession {
               },
             ],
           }),
+          signal: controller.signal,
         });
 
         if (!response.ok) {
           const errorText = await response.text().catch(() => "");
 
           throw new Error(
-            `Ollama request failed (${response.status})${errorText
-              ? `: ${errorText.slice(0, 500)}`
-              : ""
+            `Ollama request failed (${response.status})${
+              errorText ? `: ${errorText.slice(0, 500)}` : ""
             }`
           );
         }
 
         if (!response.body) {
-          throw new Error(
-            "Ollama response body is not readable"
-          );
+          throw new Error("Ollama response body is not readable");
         }
 
         /*
@@ -257,8 +252,7 @@ export function useOllamaSession(): OllamaSession {
             try {
               const chunk = JSON.parse(trimmed);
 
-              const token =
-                chunk?.message?.content ?? "";
+              const token = chunk?.message?.content ?? "";
 
               if (!token) continue;
 
@@ -273,10 +267,7 @@ export function useOllamaSession(): OllamaSession {
                 text: answer,
               });
             } catch (parseError) {
-              console.warn(
-                "[jarvis] Ollama stream parse warning:",
-                parseError
-              );
+              console.warn("[jarvis] Ollama stream parse warning:", parseError);
             }
           }
         }
@@ -297,8 +288,7 @@ export function useOllamaSession(): OllamaSession {
             try {
               const chunk = JSON.parse(trimmed);
 
-              const token =
-                chunk?.message?.content ?? "";
+              const token = chunk?.message?.content ?? "";
 
               if (token) {
                 answer += token;
@@ -316,9 +306,7 @@ export function useOllamaSession(): OllamaSession {
         }
 
         if (!answer.trim()) {
-          throw new Error(
-            "Ollama returned an empty response"
-          );
+          throw new Error("Ollama returned an empty response");
         }
 
         /*
@@ -335,22 +323,22 @@ export function useOllamaSession(): OllamaSession {
           kind: "response_generated",
           label: "Response generated",
           detail: answer.slice(0, 100),
-        }).catch(() => { });
+        }).catch(() => {});
 
         /*
          * Speak response.
          */
         speak(answer);
       } catch (err) {
-        const message =
-          err instanceof Error
-            ? err.message
-            : String(err);
+        // Point 1: if we aborted this on purpose (deactivate), don't
+        // surface it as an error state.
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
 
-        console.error(
-          "[jarvis] Ollama error:",
-          err
-        );
+        const message = err instanceof Error ? err.message : String(err);
+
+        console.error("[jarvis] Ollama error:", err);
 
         setError(message);
         setOrbState("error");
@@ -362,14 +350,10 @@ export function useOllamaSession(): OllamaSession {
         }, 1500);
       } finally {
         processingRef.current = false;
+        abortControllerRef.current = null;
       }
     },
-    [
-      finalizeMessage,
-      logTimeline,
-      speak,
-      upsertStreaming,
-    ]
+    [finalizeMessage, logTimeline, speak, upsertStreaming]
   );
 
   /*
@@ -385,9 +369,7 @@ export function useOllamaSession(): OllamaSession {
     setError(null);
 
     try {
-      const SpeechRecognition =
-        window.SpeechRecognition ??
-        window.webkitSpeechRecognition;
+      const SpeechRecognition = window.SpeechRecognition ?? window.webkitSpeechRecognition;
 
       if (!SpeechRecognition) {
         throw new Error(
@@ -419,16 +401,13 @@ export function useOllamaSession(): OllamaSession {
 
         const indexes = Object.keys(event.results);
 
-        const lastIndex =
-          Number(indexes[indexes.length - 1]);
+        const lastIndex = Number(indexes[indexes.length - 1]);
 
-        const result =
-          event.results[lastIndex];
+        const result = event.results[lastIndex];
 
         if (!result) return;
 
-        const text =
-          result[0]?.transcript?.trim();
+        const text = result[0]?.transcript?.trim();
 
         if (!text) return;
 
@@ -438,16 +417,13 @@ export function useOllamaSession(): OllamaSession {
       /*
        * Recognition error.
        */
-      recognition.onerror = (event: any) => {
+      recognition.onerror = (event) => {
         console.warn("[jarvis] speech recognition error:", {
           error: event?.error,
           message: event?.message,
         });
 
-        if (
-          event?.error === "not-allowed" ||
-          event?.error === "service-not-allowed"
-        ) {
+        if (event?.error === "not-allowed" || event?.error === "service-not-allowed") {
           activeRef.current = false;
           setActive(false);
           setOrbState("error");
@@ -471,17 +447,9 @@ export function useOllamaSession(): OllamaSession {
        * and is not speaking.
        */
       recognition.onend = () => {
-        if (
-          activeRef.current &&
-          !speakingRef.current &&
-          !processingRef.current
-        ) {
+        if (activeRef.current && !speakingRef.current && !processingRef.current) {
           setTimeout(() => {
-            if (
-              !activeRef.current ||
-              speakingRef.current ||
-              processingRef.current
-            ) {
+            if (!activeRef.current || speakingRef.current || processingRef.current) {
               return;
             }
 
@@ -507,7 +475,7 @@ export function useOllamaSession(): OllamaSession {
       void setVoiceState({
         orbState: "listening",
         sessionActive: true,
-      }).catch(() => { });
+      }).catch(() => {});
 
       /*
        * Timeline.
@@ -515,24 +483,17 @@ export function useOllamaSession(): OllamaSession {
       void logTimeline({
         kind: "completed",
         label: "Jarvis online",
-        detail:
-          "Ollama/Gemma3 voice session active",
-      }).catch(() => { });
+        detail: "Ollama/Gemma3 voice session active",
+      }).catch(() => {});
 
       /*
        * Start microphone recognition.
        */
       recognition.start();
     } catch (err) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : String(err);
+      const message = err instanceof Error ? err.message : String(err);
 
-      console.error(
-        "[jarvis] Ollama activation failed:",
-        err
-      );
+      console.error("[jarvis] Ollama activation failed:", err);
 
       setError(message);
       setOrbState("error");
@@ -542,12 +503,7 @@ export function useOllamaSession(): OllamaSession {
     } finally {
       setConnecting(false);
     }
-  }, [
-    askOllama,
-    connecting,
-    logTimeline,
-    setVoiceState,
-  ]);
+  }, [askOllama, connecting, logTimeline, setVoiceState]);
 
   /*
    * ------------------------------------------------------------
@@ -558,6 +514,11 @@ export function useOllamaSession(): OllamaSession {
   const deactivate = useCallback(() => {
     activeRef.current = false;
     processingRef.current = false;
+
+    // Point 1 fix: cancel any in-flight Ollama request so it doesn't
+    // keep streaming/writing to Convex after the user has stopped Jarvis.
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
 
     try {
       recognitionRef.current?.stop();
@@ -577,7 +538,7 @@ export function useOllamaSession(): OllamaSession {
     void setVoiceState({
       orbState: "idle",
       sessionActive: false,
-    }).catch(() => { });
+    }).catch(() => {});
   }, [setVoiceState]);
 
   /*
@@ -601,6 +562,8 @@ export function useOllamaSession(): OllamaSession {
    * ------------------------------------------------------------
    */
 
+  // Note: this is a decorative animation signal, not real mic input
+  // level. Kept as random noise on purpose for the orb pulse effect.
   const getLevel = useCallback(() => {
     if (speakingRef.current) {
       return 0.55 + Math.random() * 0.25;
