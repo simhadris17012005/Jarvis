@@ -14,6 +14,12 @@ const MODEL = process.env.OLLAMA_MODEL ?? "gemma3:latest";
 
 const REQUEST_TIMEOUT_MS = 180_000;
 
+/*
+ * ------------------------------------------------------------
+ * Request validation
+ * ------------------------------------------------------------
+ */
+
 function isValidMessages(value: unknown): value is ChatMessage[] {
   return (
     Array.isArray(value) &&
@@ -29,7 +35,197 @@ function isValidMessages(value: unknown): value is ChatMessage[] {
   );
 }
 
-async function askOllama(messages: ChatMessage[]): Promise<string> {
+/*
+ * ------------------------------------------------------------
+ * Get latest user message
+ * ------------------------------------------------------------
+ */
+
+function getLatestUserMessage(
+  messages: ChatMessage[]
+): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user") {
+      return messages[i].content.trim();
+    }
+  }
+
+  return "";
+}
+
+/*
+ * ------------------------------------------------------------
+ * Deterministic YouTube playback detection
+ *
+ * This runs BEFORE trusting the LLM tool decision.
+ *
+ * Examples:
+ *
+ * "open YouTube and play Aaya Sher"
+ * "play Aaya Sher on YouTube"
+ * "play the Aaya Sher song on YouTube"
+ * "search YouTube for Iris and play it"
+ *
+ * -> youtube_play
+ * ------------------------------------------------------------
+ */
+
+function detectYouTubePlayRequest(
+  text: string
+): string | null {
+  const original = text.trim();
+
+  if (!original) {
+    return null;
+  }
+
+  const lower = original.toLowerCase();
+
+  const mentionsYouTube =
+    /\byou\s*tube\b/i.test(original) ||
+    /\byoutube\b/i.test(original);
+
+  const mentionsPlay =
+    /\bplay\b/i.test(original) ||
+    /\bplaying\b/i.test(original) ||
+    /\bplay\s+the\b/i.test(original);
+
+  const mentionsSong =
+    /\bsong\b/i.test(original) ||
+    /\bmusic\b/i.test(original) ||
+    /\btrack\b/i.test(original);
+
+  /*
+   * Must clearly be a YouTube playback request.
+   *
+   * We also allow:
+   * "play Iris"
+   *
+   * because the user may already be talking to Jarvis
+   * and expect YouTube playback.
+   */
+  if (!mentionsPlay) {
+    return null;
+  }
+
+  if (!mentionsYouTube && !mentionsSong) {
+    return null;
+  }
+
+  let query = original;
+
+  /*
+   * Remove common command prefixes.
+   */
+  query = query
+    .replace(
+      /^\s*(hi|hello|hey)\s+jarvis[\s,:-]*/i,
+      ""
+    )
+    .trim();
+
+  /*
+   * Remove "open YouTube".
+   */
+  query = query.replace(
+    /\bopen\s+(?:the\s+)?you\s*tube\b/gi,
+    ""
+  );
+
+  /*
+   * Remove "search YouTube for".
+   */
+  query = query.replace(
+    /\bsearch\s+(?:on\s+)?(?:the\s+)?you\s*tube\s+(?:for\s+)?/gi,
+    ""
+  );
+
+  /*
+   * Remove "search for".
+   */
+  query = query.replace(
+    /\bsearch\s+for\b/gi,
+    ""
+  );
+
+  /*
+   * Remove playback command.
+   */
+  query = query.replace(
+    /\bplay(?:ing)?\b/gi,
+    ""
+  );
+
+  /*
+   * Remove common YouTube phrases.
+   */
+  query = query.replace(
+    /\bon\s+(?:the\s+)?you\s*tube\b/gi,
+    ""
+  );
+
+  query = query.replace(
+    /\b(?:on\s+)?you\s*tube\b/gi,
+    ""
+  );
+
+  /*
+   * Remove "the song", "song", "music", "track".
+   */
+  query = query.replace(
+    /\bthe\s+(?:song|music|track)\b/gi,
+    ""
+  );
+
+  query = query.replace(
+    /\b(?:song|music|track)\b/gi,
+    ""
+  );
+
+  /*
+   * Remove common filler words.
+   */
+  query = query.replace(
+    /^\s*(?:for|called|named)\s+/i,
+    ""
+  );
+
+  query = query.replace(
+    /\s+(?:and\s+)?play(?:\s+the)?\s*$/i,
+    ""
+  );
+
+  query = query
+    .replace(/\s+/g, " ")
+    .replace(/^[\s,:-]+|[\s,:-]+$/g, "")
+    .trim();
+
+  /*
+   * Safety fallback:
+   *
+   * If extraction accidentally becomes empty,
+   * don't override the LLM.
+   */
+  if (!query) {
+    return null;
+  }
+
+  console.log(
+    `[jarvis] Deterministic YouTube intent detected: "${query}"`
+  );
+
+  return query;
+}
+
+/*
+ * ------------------------------------------------------------
+ * Ollama
+ * ------------------------------------------------------------
+ */
+
+async function askOllama(
+  messages: ChatMessage[]
+): Promise<string> {
   const controller = new AbortController();
 
   const timeoutId = setTimeout(
@@ -76,6 +272,60 @@ async function askOllama(messages: ChatMessage[]): Promise<string> {
   }
 }
 
+/*
+ * ------------------------------------------------------------
+ * Execute tool and return response
+ * ------------------------------------------------------------
+ */
+
+async function runTool(
+  name: string,
+  args: Record<string, unknown>
+) {
+  console.log(
+    `[jarvis] Executing tool: ${name}`,
+    args
+  );
+
+  const toolResult = await executeTool(name, args);
+
+  if (!toolResult.success) {
+    return NextResponse.json({
+      model: MODEL,
+      message: {
+        role: "assistant",
+        content:
+          `I couldn't complete that request. ` +
+          toolResult.message,
+      },
+      tool: {
+        name,
+        args,
+        result: toolResult,
+      },
+    });
+  }
+
+  return NextResponse.json({
+    model: MODEL,
+    message: {
+      role: "assistant",
+      content: toolResult.message,
+    },
+    tool: {
+      name,
+      args,
+      result: toolResult,
+    },
+  });
+}
+
+/*
+ * ------------------------------------------------------------
+ * POST
+ * ------------------------------------------------------------
+ */
+
 export async function POST(request: Request) {
   try {
     const body = await request.json().catch(() => null);
@@ -90,22 +340,66 @@ export async function POST(request: Request) {
       );
     }
 
+    const messages = body.messages;
+
     /*
-     * Friday is now the reasoning/tool-selection layer.
+     * --------------------------------------------------------
+     * STEP 1
+     * Deterministic YouTube playback detection.
+     *
+     * This happens BEFORE Ollama.
+     * --------------------------------------------------------
      */
-    const fridayMessages = buildFridayMessages(body.messages);
 
-    const rawFridayResponse = await askOllama(fridayMessages);
+    const latestUserMessage =
+      getLatestUserMessage(messages);
 
-    if (!rawFridayResponse.trim()) {
-      throw new Error("Friday returned an empty response.");
+    const youtubeQuery =
+      detectYouTubePlayRequest(latestUserMessage);
+
+    if (youtubeQuery) {
+      console.log(
+        `[jarvis] Direct youtube_play: ${youtubeQuery}`
+      );
+
+      return runTool("youtube_play", {
+        query: youtubeQuery,
+      });
     }
 
-    const decision = parseFridayDecision(rawFridayResponse);
+    /*
+     * --------------------------------------------------------
+     * STEP 2
+     * Friday reasoning/tool selection.
+     * --------------------------------------------------------
+     */
+
+    const fridayMessages =
+      buildFridayMessages(messages);
+
+    const rawFridayResponse =
+      await askOllama(fridayMessages);
+
+    if (!rawFridayResponse.trim()) {
+      throw new Error(
+        "Friday returned an empty response."
+      );
+    }
+
+    console.log(
+      "[jarvis] Friday decision:",
+      rawFridayResponse
+    );
+
+    const decision =
+      parseFridayDecision(rawFridayResponse);
 
     /*
-     * Normal conversational answer.
+     * --------------------------------------------------------
+     * NORMAL ANSWER
+     * --------------------------------------------------------
      */
+
     if (decision.type === "answer") {
       return NextResponse.json({
         model: MODEL,
@@ -118,53 +412,30 @@ export async function POST(request: Request) {
     }
 
     /*
-     * Tool request.
+     * --------------------------------------------------------
+     * TOOL REQUEST
+     * --------------------------------------------------------
      */
-    const toolResult = await executeTool(
+
+    return runTool(
       decision.name,
       decision.args
     );
-
-    if (!toolResult.success) {
-      return NextResponse.json({
-        model: MODEL,
-        message: {
-          role: "assistant",
-          content: `I couldn't complete that request. ${toolResult.message}`,
-        },
-        tool: {
-          name: decision.name,
-          args: decision.args,
-          result: toolResult,
-        },
-      });
-    }
-
-    /*
-     * Browser-side actions are returned to the client.
-     * The browser itself performs the action.
-     */
-    return NextResponse.json({
-      model: MODEL,
-      message: {
-        role: "assistant",
-        content: toolResult.message,
-      },
-      tool: {
-        name: decision.name,
-        args: decision.args,
-        result: toolResult,
-      },
-    });
   } catch (error) {
-    console.error("[jarvis] Friday/Ollama error:", error);
+    console.error(
+      "[jarvis] Friday/Ollama error:",
+      error
+    );
 
-    if (error instanceof Error && error.name === "AbortError") {
+    if (
+      error instanceof Error &&
+      error.name === "AbortError"
+    ) {
       return NextResponse.json(
         {
-          error: `Friday/Ollama did not respond within ${
-            REQUEST_TIMEOUT_MS / 1000
-          } seconds.`,
+          error:
+            `Friday/Ollama did not respond within ` +
+            `${REQUEST_TIMEOUT_MS / 1000} seconds.`,
         },
         { status: 504 }
       );
@@ -172,9 +443,12 @@ export async function POST(request: Request) {
 
     return NextResponse.json(
       {
-        error: "Could not connect to Friday/Ollama.",
+        error:
+          "Could not connect to Friday/Ollama.",
         details:
-          error instanceof Error ? error.message : String(error),
+          error instanceof Error
+            ? error.message
+            : String(error),
       },
       { status: 500 }
     );
