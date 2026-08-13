@@ -1,13 +1,18 @@
 import { NextResponse } from "next/server";
+import {
+  buildFridayMessages,
+  parseFridayDecision,
+} from "@/lib/fridayBrain";
+import type { ChatMessage } from "@/lib/types";
+import { executeTool } from "@/lib/tools";
 
-const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://127.0.0.1:11434/api/chat";
-const MODEL = process.env.OLLAMA_MODEL ?? "gemma3";
-const REQUEST_TIMEOUT_MS = 30_000;
+const OLLAMA_URL =
+  process.env.OLLAMA_URL ?? "http://127.0.0.1:11434/api/chat";
 
-interface ChatMessage {
-  role: string;
-  content: string;
-}
+const OLLAMA_API_KEY = process.env.OLLAMA_API_KEY;
+const MODEL = process.env.OLLAMA_MODEL ?? "gemma3:latest";
+
+const REQUEST_TIMEOUT_MS = 180_000;
 
 function isValidMessages(value: unknown): value is ChatMessage[] {
   return (
@@ -24,6 +29,53 @@ function isValidMessages(value: unknown): value is ChatMessage[] {
   );
 }
 
+async function askOllama(messages: ChatMessage[]): Promise<string> {
+  const controller = new AbortController();
+
+  const timeoutId = setTimeout(
+    () => controller.abort(),
+    REQUEST_TIMEOUT_MS
+  );
+
+  try {
+    const headers: HeadersInit = {
+      "Content-Type": "application/json",
+    };
+
+    if (OLLAMA_API_KEY) {
+      headers.Authorization = `Bearer ${OLLAMA_API_KEY}`;
+    }
+
+    const response = await fetch(OLLAMA_URL, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: MODEL,
+        messages,
+        stream: false,
+        options: {
+          temperature: 0.4,
+        },
+      }),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+
+      throw new Error(
+        `Ollama request failed (${response.status}): ${errorText}`
+      );
+    }
+
+    const data = await response.json();
+
+    return data?.message?.content ?? "";
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 export async function POST(request: Request) {
   try {
     const body = await request.json().catch(() => null);
@@ -38,94 +90,93 @@ export async function POST(request: Request) {
       );
     }
 
-    // Point 2 fix: bound how long we'll wait on Ollama.
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    /*
+     * Friday is now the reasoning/tool-selection layer.
+     */
+    const fridayMessages = buildFridayMessages(body.messages);
 
-    let response: Response;
+    const rawFridayResponse = await askOllama(fridayMessages);
 
-    try {
-      response = await fetch(OLLAMA_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
+    if (!rawFridayResponse.trim()) {
+      throw new Error("Friday returned an empty response.");
+    }
+
+    const decision = parseFridayDecision(rawFridayResponse);
+
+    /*
+     * Normal conversational answer.
+     */
+    if (decision.type === "answer") {
+      return NextResponse.json({
+        model: MODEL,
+        message: {
+          role: "assistant",
+          content: decision.text,
         },
-        body: JSON.stringify({
-          model: MODEL,
-          messages: body.messages,
-          stream: true,
-          options: {
-            temperature: 0.4,
-          },
-        }),
-        signal: controller.signal,
+        tool: null,
       });
-    } catch (fetchError) {
-      if (fetchError instanceof Error && fetchError.name === "AbortError") {
-        return NextResponse.json(
-          { error: `Ollama did not respond within ${REQUEST_TIMEOUT_MS / 1000}s.` },
-          { status: 504 }
-        );
-      }
-      throw fetchError;
-    } finally {
-      clearTimeout(timeoutId);
     }
 
-    if (!response.ok) {
-      const errorText = await response.text();
+    /*
+     * Tool request.
+     */
+    const toolResult = await executeTool(
+      decision.name,
+      decision.args
+    );
 
-      return NextResponse.json(
-        {
-          error: "Ollama request failed",
-          details: errorText,
+    if (!toolResult.success) {
+      return NextResponse.json({
+        model: MODEL,
+        message: {
+          role: "assistant",
+          content: `I couldn't complete that request. ${toolResult.message}`,
         },
-        {
-          status: response.status,
-        }
-      );
-    }
-
-    if (!response.body) {
-      return NextResponse.json(
-        {
-          error: "Ollama returned no response body",
+        tool: {
+          name: decision.name,
+          args: decision.args,
+          result: toolResult,
         },
-        {
-          status: 500,
-        }
-      );
+      });
     }
 
-    return new Response(response.body, {
-      status: 200,
-      headers: {
-        "Content-Type": "application/x-ndjson; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
+    /*
+     * Browser-side actions are returned to the client.
+     * The browser itself performs the action.
+     */
+    return NextResponse.json({
+      model: MODEL,
+      message: {
+        role: "assistant",
+        content: toolResult.message,
+      },
+      tool: {
+        name: decision.name,
+        args: decision.args,
+        result: toolResult,
       },
     });
   } catch (error) {
-    console.error("[ollama]", error);
+    console.error("[jarvis] Friday/Ollama error:", error);
+
+    if (error instanceof Error && error.name === "AbortError") {
+      return NextResponse.json(
+        {
+          error: `Friday/Ollama did not respond within ${
+            REQUEST_TIMEOUT_MS / 1000
+          } seconds.`,
+        },
+        { status: 504 }
+      );
+    }
 
     return NextResponse.json(
       {
-        error: "Could not connect to Ollama",
-        details: error instanceof Error ? error.message : String(error),
+        error: "Could not connect to Friday/Ollama.",
+        details:
+          error instanceof Error ? error.message : String(error),
       },
-      {
-        status: 500,
-      }
+      { status: 500 }
     );
   }
 }
-
-/*
- * NOTE on point 4 (public deploy exposure):
- * This route has no auth or rate limiting. That's fine for local-only use,
- * but if this is deployed publicly (e.g. Vercel) and pointed at a real
- * Ollama endpoint, anyone can call it. Options if you keep the public deploy:
- *   - Add a simple shared-secret header check (compare against process.env.API_SECRET)
- *   - Add rate limiting (e.g. Vercel's built-in, or Upstash Ratelimit)
- *   - Or simplest: don't expose this route publicly — keep Jarvis on localhost only.
- */

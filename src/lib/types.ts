@@ -1,3 +1,8 @@
+export type ChatMessage = {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+};
+
 export type OrbState =
   | "idle"
   | "listening"
